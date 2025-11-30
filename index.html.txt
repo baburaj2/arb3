@@ -1,0 +1,53 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Arb Scanner (10%+ GAP)</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial; padding:12px; background:#0f172a; color:#e6eef8;}
+    h1{font-size:18px;margin:0 0 8px}
+    #status{font-size:12px; opacity:0.9}
+    #list{margin-top:12px; display:flex; flex-direction:column; gap:8px;}
+    .card{background:linear-gradient(135deg,#0b1220,#0f172a); padding:10px; border-radius:10px; box-shadow:0 6px 18px rgba(2,6,23,0.6); border:1px solid rgba(255,255,255,0.03)}
+    .sym{font-weight:700;font-size:16px}
+    .small{font-size:12px;opacity:0.85}
+    .gap{font-weight:800;color:#ffb454}
+    .meta{display:flex;justify-content:space-between;margin-top:6px; font-size:13px}
+  </style>
+</head>
+<body>
+  <h1>Auto Arb Scanner — 10%+ GAP</h1>
+  <div id="status">Connecting...</div>
+  <div id="list"></div>
+
+  <script>
+    const evtSource = new EventSource('/events');
+    const list = document.getElementById('list');
+    const status = document.getElementById('status');
+
+    evtSource.onopen = () => { status.textContent = 'Connected — waiting for gaps...'; }
+    evtSource.onerror = (e) => { status.textContent = 'Disconnected. Retrying...'; }
+
+    evtSource.onmessage = function(e){
+      try {
+        const d = JSON.parse(e.data);
+        // create a compact card
+        const card = document.createElement('div');
+        card.className = 'card';
+        card.innerHTML = `
+          <div class="sym">${d.symbol} <span class="gap"> ${d.gap}%</span></div>
+          <div class="meta">
+            <div class="small">LOW: ${d.lowEx} ${Number(d.lowP).toFixed(6)}</div>
+            <div class="small">HIGH: ${d.highEx} ${Number(d.highP).toFixed(6)}</div>
+          </div>
+          <div class="small" style="margin-top:6px">${new Date(d.ts).toLocaleString()}</div>
+        `;
+        list.prepend(card);
+        // keep only last 40
+        while(list.children.length > 40) list.removeChild(list.lastChild);
+      } catch(err){}
+    };
+  </script>
+</body>
+</html>

@@ -1,0 +1,14 @@
+{
+  "name": "arb-scanner-web",
+  "version": "1.0.0",
+  "description": "Auto token discovery arbitrage scanner (FAST MODE) - 12 exchanges, 10%+ gap filter",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "axios": "^1.5.0",
+    "express": "^4.18.2",
+    "p-limit": "^4.0.0"
+  }
+}

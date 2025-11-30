@@ -1,0 +1,315 @@
+// server.js
+// Node.js Express + SSE web arbitrage scanner (FAST MODE)
+// - Auto token discovery from primary exchanges
+// - Price sampling across 12 exchanges
+// - Emits tokens with GAP >= 10% to connected browsers via SSE
+
+const express = require('express');
+const axios = require('axios');
+const pLimit = require('p-limit');
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+// === Config ===
+const MIN_GAP_PERCENT = 10;        // only show gaps >= 10%
+const SCAN_INTERVAL_MS = 10_000;   // 10s between full scans (adjustable)
+const CONCURRENCY = 8;             // parallel HTTP calls
+const PRIMARY_EXCHANGES_FOR_SYMBOLS = ['Binance','MEXC','Gate','KuCoin']; // for token discovery
+const ALL_EXCHANGES = [
+  'Binance','OKX','Bybit','KuCoin','Bitget',
+  'Gate','MEXC','BingX','Bitmart','CoinEx',
+  'DigiFinex','BitForex'
+];
+
+// === Helpers / API wrappers ===
+// Note: We request public endpoints only. Some endpoints return different pair formats.
+
+async function fetchBinanceTickers(){
+  // returns array of {symbol, price}
+  const url = 'https://api.binance.com/api/v3/ticker/price';
+  const r = await axios.get(url, { timeout: 8000 });
+  return r.data; // [{symbol: "BTCUSDT", price: "xxxxx"}, ...]
+}
+
+async function fetchMexcTickers(){
+  const url = 'https://api.mexc.com/api/v3/ticker/price';
+  const r = await axios.get(url, { timeout: 8000 });
+  return r.data;
+}
+
+async function fetchGateTickers(){
+  const url = 'https://api.gateio.ws/api/v4/spot/tickers';
+  const r = await axios.get(url, { timeout: 8000 });
+  // Gate returns [{currency_pair:"SOL_USDT", last:"..."}]
+  return r.data;
+}
+
+async function fetchKucoinTickers(){
+  const url = 'https://api.kucoin.com/api/v1/market/allTickers';
+  const r = await axios.get(url, { timeout: 8000 });
+  return r.data.data.ticker; // [{symbol: "BTC-USDT", last: "..."}, ...]
+}
+
+// Per-exchange price fetch functions (single symbol)
+async function priceBinance(symbol){ // e.g. BTCUSDT
+  try {
+    const r = await axios.get(`https://api.binance.com/api/v3/ticker/price?symbol=${symbol}`, { timeout: 6000 });
+    return Number(r.data.price);
+  } catch(e){ return null; }
+}
+
+async function priceMexc(symbol){ // symbol same
+  try {
+    const r = await axios.get(`https://api.mexc.com/api/v3/ticker/price?symbol=${symbol}`, { timeout: 6000 });
+    return Number(r.data.price);
+  } catch(e){ return null; }
+}
+
+async function priceGate(symbol){ // symbol passed like BTCUSDT -> Gate expects BTC_USDT
+  try {
+    const pair = symbol.replace('USDT','_USDT');
+    const r = await axios.get(`https://api.gateio.ws/api/v4/spot/tickers?currency_pair=${pair}`, { timeout: 6000 });
+    if(Array.isArray(r.data) && r.data.length) return Number(r.data[0].last);
+    return null;
+  } catch(e){ return null; }
+}
+
+async function priceKucoin(symbol){ // symbol BTCUSDT -> KUCOIN BTC-USDT
+  try {
+    const pair = symbol.replace('USDT','-USDT');
+    const r = await axios.get(`https://api.kucoin.com/api/v1/market/orderbook/level1?symbol=${pair}`, { timeout: 6000 });
+    return Number(r.data.data.price);
+  } catch(e){ return null; }
+}
+
+async function priceOKX(symbol){ // OKX expects like ETH-USDT
+  try{
+    const pair = symbol.replace('USDT','-USDT');
+    const r = await axios.get(`https://www.okx.com/api/v5/market/ticker?instId=${pair}`, { timeout: 6000 });
+    if(r.data && r.data.data && r.data.data.length) return Number(r.data.data[0].last);
+    return null;
+  } catch(e){ return null; }
+}
+
+async function priceBybit(symbol){
+  try{
+    const r = await axios.get(`https://api.bybit.com/v5/market/tickers?category=spot&symbol=${symbol}`, { timeout: 6000 });
+    const list = r.data.result ? r.data.result.list : null;
+    if(list && list.length) return Number(list[0].lastPrice);
+    return null;
+  }catch(e){ return null; }
+}
+
+async function priceBitget(symbol){
+  try{
+    const r = await axios.get(`https://api.bitget.com/api/spot/v1/market/ticker?symbol=${symbol}`, { timeout: 6000 });
+    if(r.data && r.data.data && r.data.data.length) return Number(r.data.data[0].last);
+    return null;
+  }catch(e){ return null; }
+}
+
+async function priceBingX(symbol){
+  try{
+    const r = await axios.get(`https://api.bingx.com/api/v1/market/ticker?symbol=${symbol}`, { timeout: 6000 });
+    if(r.data && r.data.data) return Number(r.data.data.last);
+    return null;
+  }catch(e){ return null; }
+}
+
+async function priceBitmart(symbol){
+  try{
+    const r = await axios.get(`https://api-cloud.bitmart.com/spot/v1/ticker?symbol=${symbol}`, { timeout: 6000 });
+    if(r.data && r.data.data) return Number(r.data.data.last_price || r.data.data[0].last);
+    return null;
+  }catch(e){ return null; }
+}
+
+async function priceCoinEx(symbol){
+  try{
+    const r = await axios.get(`https://api.coinex.com/v1/market/ticker?market=${symbol}`, { timeout: 6000 });
+    if(r.data && r.data.data && r.data.data.length && r.data.data[0].last) return Number(r.data.data[0].last);
+    return null;
+  }catch(e){ return null; }
+}
+
+async function priceDigiFinex(symbol){
+  try{
+    const r = await axios.get(`https://openapi.digifinex.com/v3/ticker?symbol=${symbol}`, { timeout: 6000 });
+    if(r.data && r.data.ticker && r.data.ticker.last) return Number(r.data.ticker.last);
+    return null;
+  }catch(e){ return null; }
+}
+
+async function priceBitForex(symbol){
+  try{
+    // BitForex API sometimes uses symbol with underscore
+    const r = await axios.get(`https://api.bitforex.com/api/v1/market/ticker?symbol=${symbol}`, { timeout: 6000 });
+    if(r.data && r.data.data && r.data.data.last) return Number(r.data.data.last);
+    return null;
+  }catch(e){ return null; }
+}
+
+// Map exchange name -> price function
+const PRICE_FN = {
+  'Binance': priceBinance,
+  'MEXC': priceMexc,
+  'Gate': priceGate,
+  'KuCoin': priceKucoin,
+  'OKX': priceOKX,
+  'Bybit': priceBybit,
+  'Bitget': priceBitget,
+  'BingX': priceBingX,
+  'Bitmart': priceBitmart,
+  'CoinEx': priceCoinEx,
+  'DigiFinex': priceDigiFinex,
+  'BitForex': priceBitForex
+};
+
+// === Token discovery (FAST MODE) ===
+// We fetch symbol lists from a few stable / primary exchanges (Binance, MEXC, Gate, KuCoin).
+// Then derive a union of USDT pairs and filter common tokens.
+async function discoverSymbols(){
+  try {
+    const [b, m, g, k] = await Promise.all([
+      fetchBinanceTickers().catch(()=>[]),
+      fetchMexcTickers().catch(()=>[]),
+      fetchGateTickers().catch(()=>[]),
+      fetchKucoinTickers().catch(()=>[])
+    ]);
+
+    const set = new Set();
+
+    // Binance: symbol field like BTCUSDT
+    (b||[]).forEach(it => {
+      if(it.symbol && it.symbol.endsWith('USDT')) set.add(it.symbol);
+    });
+
+    // MEXC: similar
+    (m||[]).forEach(it => {
+      if(it.symbol && it.symbol.endsWith('USDT')) set.add(it.symbol);
+    });
+
+    // Gate: currency_pair like SOL_USDT
+    (g||[]).forEach(it => {
+      if(it.currency_pair && it.currency_pair.endsWith('_USDT')) set.add(it.currency_pair.replace('_USDT','USDT'));
+    });
+
+    // KuCoin: symbol like BTC-USDT
+    (k||[]).forEach(it=>{
+      if(it.symbol && it.symbol.endsWith('-USDT')) set.add(it.symbol.replace('-USDT','USDT'));
+    });
+
+    // Return top N symbols by heuristic (largest set) to keep scan light
+    const symbols = Array.from(set);
+    // Sort to prioritize majors first (simple heuristic: length ascending; majors like BTCUSDT first)
+    symbols.sort((a,b)=>a.length - b.length);
+    // Limit to 300 symbols to avoid overload (FAST MODE)
+    return symbols.slice(0, 300);
+  } catch(e){
+    console.error('discoverSymbols error', e.message);
+    return [];
+  }
+}
+
+// === Scanner ===
+let clients = []; // SSE clients
+
+app.use(express.static('public'));
+
+// SSE endpoint for frontend
+app.get('/events', (req,res) => {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache',
+    'Connection': 'keep-alive'
+  });
+  res.write('\n');
+  clients.push(res);
+  req.on('close', () => {
+    clients = clients.filter(c => c !== res);
+  });
+});
+
+function sendEvent(data){
+  const payload = `data: ${JSON.stringify(data)}\n\n`;
+  clients.forEach(c => c.write(payload));
+}
+
+// Utility: limited parallel calls
+const limit = pLimit(CONCURRENCY);
+
+async function samplePricesForSymbol(symbol){
+  const results = {};
+  const tasks = Object.keys(PRICE_FN).map(ex => limit(async () => {
+    try {
+      const fn = PRICE_FN[ex];
+      const p = await fn(symbol);
+      if(p && !Number.isNaN(p)) results[ex] = p;
+    } catch(err){}
+  }));
+  await Promise.all(tasks);
+  return results; // {exchange: price, ...}
+}
+
+function computeGap(prices){
+  const exs = Object.keys(prices);
+  if(exs.length < 2) return null;
+  let lowEx = exs[0], highEx = exs[0];
+  exs.forEach(e=>{
+    if(prices[e] < prices[lowEx]) lowEx = e;
+    if(prices[e] > prices[highEx]) highEx = e;
+  });
+  const lowP = prices[lowEx], highP = prices[highEx];
+  const gap = ((highP - lowP) / lowP) * 100;
+  return { lowEx, highEx, lowP, highP, gap };
+}
+
+// Main loop
+let runScanning = true;
+async function mainLoop(){
+  console.log('Starting FAST auto-token arbitrage scanner (10%+ filter)...');
+  while(runScanning){
+    try {
+      const symbols = await discoverSymbols();
+      if(!symbols.length){
+        console.log('No symbols discovered; retrying in 10s');
+        await new Promise(r=>setTimeout(r,10000));
+        continue;
+      }
+      // Check each symbol in parallel but limited concurrency
+      await Promise.all(symbols.map(s => limit(async () => {
+        try {
+          const prices = await samplePricesForSymbol(s);
+          const res = computeGap(prices);
+          if(res && res.gap >= MIN_GAP_PERCENT){
+            const out = {
+              symbol: s,
+              gap: Number(res.gap.toFixed(2)),
+              lowEx: res.lowEx, lowP: res.lowP,
+              highEx: res.highEx, highP: res.highP,
+              ts: Date.now()
+            };
+            console.log('GAP FOUND:', out);
+            sendEvent(out);
+          }
+        } catch(e){
+          // ignore per-symbol failures
+        }
+      })));
+    } catch(e){
+      console.error('Main loop error', e.message);
+    }
+    await new Promise(r=>setTimeout(r, SCAN_INTERVAL_MS));
+  }
+}
+
+app.get('/', (req,res) => {
+  res.sendFile(__dirname + '/public/index.html');
+});
+
+app.listen(PORT, () => {
+  console.log(`Server listening on port ${PORT}`);
+  // start scanner
+  mainLoop().catch(err => console.error(err));
+});
